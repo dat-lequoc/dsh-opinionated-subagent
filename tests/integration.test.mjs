@@ -281,3 +281,38 @@ test('fork provider describes inherited context accurately', options, async () =
   assert.match(schema.description, /inherits this conversation/)
   assert.doesNotMatch(schema.description, /does not see this conversation/)
 })
+
+test('the delegation guidance reaches the assembled prompt beside the tool', options, async () => {
+  const { ctx } = await delegate({ routes: ['kiro/claude-opus-5'], efforts: {} }, undefined)
+  // Exactly what the host half does on its own mount.
+  const { delegationGuidance } = await import('../lib/delegation.js')
+  assert.equal(delegationGuidance.install(ctx), true)
+
+  const section = (await ctx.systemPrompt.assemble({})).sections
+    .find(one => one.name === 'opinionated:delegation')
+  assert.ok(section, 'the guidance section is registered')
+  assert.match(section.text, /Exploration/)
+  assert.match(section.text, /Verification/)
+  assert.match(section.text, /lead, not a fact/)
+})
+
+test('the assembled prompt carries the user-authored text, and silence when cleared', options, async () => {
+  const { ctx } = await delegate({ routes: ['kiro/claude-opus-5'], efforts: {} }, undefined)
+  // A fresh instance: the shared one is already installed for this process.
+  const { createDelegationGuidance, DELEGATION_GUIDANCE } = await import('../lib/delegation.js')
+  const guidance = createDelegationGuidance()
+  guidance.announce('subagent')
+  let configured
+  assert.equal(guidance.install(ctx, { prompt: () => configured }), true)
+
+  const text = async () => (await ctx.systemPrompt.assemble({})).sections
+    .find(one => one.name === 'opinionated:delegation')?.text
+
+  assert.equal(await text(), DELEGATION_GUIDANCE, 'an unset prompt must read as the shipped one')
+  configured = 'Leverage long-running subagents to explore, then check the diff.'
+  assert.equal(await text(), configured, 'the configured prompt never reached the prompt')
+  // Clearing the box is how the section is switched off; it must not resurrect
+  // the shipped text behind the user's back.
+  configured = ''
+  assert.equal(await text() ?? '', '', 'a cleared prompt fell back to the shipped guidance')
+})

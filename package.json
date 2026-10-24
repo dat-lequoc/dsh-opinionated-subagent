@@ -1,6 +1,6 @@
 {
   "name": "dsh-subagent-model",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A subagent tool that forces each child onto an explicitly chosen provider/model and reasoning effort instead of inheriting the parent's route",
   "type": "module",
   "main": "./lib/index.js",
@@ -10,6 +10,7 @@
     "./spawn": "./lib/spawn.js",
     "./control": "./lib/control.js",
     "./policy": "./lib/policy.js",
+    "./sanitize": "./lib/sanitize.js",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },

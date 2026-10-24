@@ -6,6 +6,9 @@
  * the facts that matter: it registers into the right slot under the right key,
  * it stages edits instead of writing per keystroke, Save writes both fields
  * through the revision-fenced scope, and a removed route takes its effort with it.
+ *
+ * The prompt editor is exercised the same way, with the shipped default arriving
+ * over the catalog route rather than being restated in the card.
  */
 
 import { strict as assert } from 'node:assert'
@@ -43,12 +46,19 @@ function loadCard(scope) {
   const registrations = []
   const injected = []
   const loaded = []
+  const requested = []
   globalThis.window = {
     __ModuleLoader__: {
       load: (entry) => { loaded.push(entry) },
     },
   }
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ routes: CATALOG }) })
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      routes: CATALOG,
+      prompt: { value: PROMPT_DEFAULT, default: PROMPT_DEFAULT },
+    }),
+  })
 
   const code = readFileSync(SOURCE, 'utf8')
   // eslint-disable-next-line no-new-func -- the artifact is a script, by format.
@@ -64,13 +74,14 @@ function loadCard(scope) {
       inject: (name, run) => { injected.push(name); run() },
       register: (options, Component) => { registrations.push({ options, Component }); return () => {} },
     },
-    configForms: { get: () => scope },
+    configForms: { get: (id) => { requested.push(id); return scope } },
   }
   ns.apply(ctx)
   return {
     ns,
     injected,
     registrations,
+    requested,
     render(Component) {
       stub.reset()
       hooks.effects.length = 0
@@ -84,6 +95,38 @@ const CATALOG = [
   { route: 'kiro/claude-opus-5', name: 'Claude Opus 5', modalities: ['text', 'image'], efforts: ['low', 'high'] },
   { route: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', modalities: ['text'] },
 ]
+
+/** The shipped delegation prompt, as the host route serves it. */
+const PROMPT_DEFAULT = 'Delegate bounded work instead of doing it here.'
+/** A user-authored replacement, as saved in the profile patch. */
+const CUSTOM_PROMPT = 'Leverage long-running subagents to explore, then report with diffs.'
+
+/** The card component, the one registration every render helper needs. */
+function cardOf(card) {
+  return card.registrations.find(one => one.options.name === 'settings.plugins.tab').Component
+}
+
+/**
+ * Run the mount effects and let the catalog fetch settle.
+ *
+ * The React stub records effects instead of running them, and its `useState`
+ * writes land in the recorded hook state, so the next render is what observes
+ * the fetched payload — exactly like a browser re-render after a fetch resolves.
+ */
+async function settle(render) {
+  for (const effect of [...render.hooks.effects]) effect()
+  await new Promise(resolve => setTimeout(resolve, 0))
+}
+
+/** The rendered prompt box. */
+function promptBox(tree) {
+  return flatten(tree).find(one => one.type === 'textarea')
+}
+
+/** A rendered button by its label. */
+function button(tree, label) {
+  return flatten(tree).find(one => one.type === 'button' && one.children.includes(label))
+}
 
 /** Collect every node of a rendered tree. */
 function flatten(node, out = []) {
@@ -102,11 +145,23 @@ function textOf(node) {
 
 function makeScope(value, writable = true) {
   const writes = []
+  const revisions = []
   return {
     writes,
+    revisions,
+    value,
+    writable,
+    /** Stand-in for the settings document arriving or changing under the card. */
+    set(next) { this.value = next },
     subscribe: () => () => {},
-    getSnapshot: () => ({ value, writable }),
-    set: async (field, next) => { writes.push([field, next]) },
+    getSnapshot() { return { value: this.value, writable: this.writable, revision: 7 } },
+    // The DSH 0.1.7 ConfigForm contract: one atomic op list, revision-fenced,
+    // resolving false (not throwing) when the Host refuses it.
+    mutate: async (ops, revision) => {
+      revisions.push(revision)
+      for (const op of ops) writes.push([op.path[0], op.value])
+      return true
+    },
   }
 }
 
@@ -154,6 +209,186 @@ test('a read-only settings document disables the controls and says so', () => {
   const selects = flatten(tree).filter(one => one.type === 'select')
   assert.ok(selects.length > 0, 'rendered no controls')
   assert.ok(selects.every(one => one.props.disabled === true), 'a control stayed enabled')
+  assert.equal(promptBox(tree).props.disabled, true, 'the prompt box stayed editable')
+  assert.equal(button(tree, 'Reset to default').props.disabled, true, 'Reset stayed enabled')
+})
+
+// ------------------------------------------------------------ prompt editor
+
+test('the prompt box shows the text the model receives right now', async () => {
+  const card = loadCard(makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT }))
+  const first = card.render(cardOf(card))
+  await settle(first)
+  const { tree } = card.render(cardOf(card))
+  assert.equal(promptBox(tree).props.value, CUSTOM_PROMPT)
+  assert.match(textOf(tree), /Custom — Reset to default restores the shipped text/)
+})
+
+test('an unset prompt shows the shipped default served by the host route', async () => {
+  const card = loadCard(makeScope({ routes: ['inherit/current'], efforts: {} }))
+  const first = card.render(cardOf(card))
+  // Nothing has answered yet, so the card must not claim the prompt is empty.
+  assert.equal(promptBox(first.tree).props.value, '')
+  assert.match(textOf(first.tree), /Waiting for the settings document/)
+  assert.equal(button(first.tree, 'Reset to default').props.disabled, true, 'Reset could fire with no default')
+
+  await settle(first)
+  const second = card.render(cardOf(card))
+  assert.equal(promptBox(second.tree).props.value, PROMPT_DEFAULT)
+  assert.match(textOf(second.tree), /Shipped default/)
+  // Already the shipped text, so there is nothing to reset — staging a no-op
+  // would otherwise light up Save for no change at all.
+  assert.equal(button(second.tree, 'Reset to default').props.disabled, true)
+})
+
+test('typing in the prompt box stages the text without writing it', async () => {
+  const scope = makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT })
+  const card = loadCard(scope)
+  const first = card.render(cardOf(card))
+  await settle(first)
+
+  const second = card.render(cardOf(card))
+  promptBox(second.tree).props.onChange({ target: { value: 'Steer with diffs.' } })
+  assert.deepEqual(scope.writes, [], 'a keystroke reached the document')
+
+  const third = card.render(cardOf(card))
+  assert.equal(promptBox(third.tree).props.value, 'Steer with diffs.')
+  assert.match(textOf(third.tree), /Edited — Save to apply/)
+})
+
+test('Save writes the prompt only when it changed', async () => {
+  const scope = makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT })
+  const card = loadCard(scope)
+  const first = card.render(cardOf(card))
+  await settle(first)
+
+  // A route edit alone must not restate the prompt: writing the unchanged text
+  // into the profile patch would freeze it against a later plugin upgrade.
+  const second = card.render(cardOf(card))
+  button(second.tree, 'Remove').props.onClick()
+  const third = card.render(cardOf(card))
+  await button(third.tree, 'Save').props.onClick()
+  assert.deepEqual(scope.writes.map(([field]) => field), ['efforts', 'routes'])
+
+  // An actual edit adds exactly one op, last.
+  const afterRouteSave = scope.writes.length
+  promptBox(card.render(cardOf(card)).tree).props.onChange({ target: { value: 'Steer with diffs.' } })
+  await button(card.render(cardOf(card)).tree, 'Save').props.onClick()
+  assert.deepEqual(scope.writes.slice(afterRouteSave).map(([field]) => field), ['efforts', 'routes', 'prompt'])
+  assert.equal(scope.writes[afterRouteSave + 2][1], 'Steer with diffs.')
+})
+
+test('clearing the prompt box saves an empty prompt, which mutes the section', async () => {
+  const scope = makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT })
+  const card = loadCard(scope)
+  const first = card.render(cardOf(card))
+  await settle(first)
+  promptBox(card.render(cardOf(card)).tree).props.onChange({ target: { value: '' } })
+  const staged = card.render(cardOf(card))
+  assert.match(textOf(staged.tree), /Empty — no guidance section is injected/)
+  await button(staged.tree, 'Save').props.onClick()
+  assert.deepEqual(scope.writes.map(([field]) => field), ['efforts', 'routes', 'prompt'])
+  assert.equal(scope.writes[2][1], '')
+})
+
+test('Reset to default stages the shipped text, and Save applies it', async () => {
+  const scope = makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT })
+  const card = loadCard(scope)
+  const first = card.render(cardOf(card))
+  await settle(first)
+
+  const withCustom = card.render(cardOf(card))
+  assert.equal(button(withCustom.tree, 'Reset to default').props.disabled, false, 'Reset was inert')
+  button(withCustom.tree, 'Reset to default').props.onClick()
+  const staged = card.render(cardOf(card))
+  assert.equal(promptBox(staged.tree).props.value, PROMPT_DEFAULT)
+  assert.match(textOf(staged.tree), /Reset staged — Save to apply/)
+  assert.deepEqual(scope.writes, [], 'Reset wrote before Save')
+  await button(staged.tree, 'Save').props.onClick()
+  assert.deepEqual(scope.writes.map(([field]) => field), ['efforts', 'routes', 'prompt'])
+  assert.equal(scope.writes[2][1], PROMPT_DEFAULT)
+})
+
+test('the prompt box keeps the saved text when the catalog route fails', async () => {
+  const card = loadCard(makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT }))
+  globalThis.fetch = async () => { throw new Error('offline') }
+  const first = card.render(cardOf(card))
+  await settle(first)
+  const second = card.render(cardOf(card))
+  assert.equal(promptBox(second.tree).props.value, CUSTOM_PROMPT, 'lost the saved prompt')
+  assert.equal(button(second.tree, 'Reset to default').props.disabled, true, 'Reset without a default')
+})
+
+test('a Host that serves no prompt default leaves the editor inert and writes no prompt', async () => {
+  // A bundle updated before its Host restarted: the route answers routes only.
+  // A route edit must still save, and must not emit an op that Host rejects.
+  const scope = makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT })
+  const card = loadCard(scope)
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ routes: CATALOG }) })
+  const first = card.render(cardOf(card))
+  await settle(first)
+
+  const second = card.render(cardOf(card))
+  assert.equal(promptBox(second.tree).props.value, CUSTOM_PROMPT)
+  assert.equal(button(second.tree, 'Reset to default').props.disabled, true, 'Reset without a default')
+  assert.match(textOf(second.tree), /shipped default has not loaded/)
+
+  button(second.tree, 'Remove').props.onClick()
+  const third = card.render(cardOf(card))
+  await button(third.tree, 'Save').props.onClick()
+  assert.deepEqual(scope.writes.map(([field]) => field), ['efforts', 'routes'])
+})
+
+test('a Host with no prompt field at all says so instead of waiting forever', async () => {
+  // The bundle updated before the Host restarted, and nothing is saved yet: the
+  // card must name the real cause rather than claim the document is loading.
+  const card = loadCard(makeScope({ routes: ['inherit/current'], efforts: {} }))
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ routes: CATALOG }) })
+  const first = card.render(cardOf(card))
+  await settle(first)
+  const second = card.render(cardOf(card))
+  const text = textOf(second.tree)
+  assert.match(text, /does not report a delegation prompt/)
+  assert.match(text, /Restart DSH after updating this plugin/)
+  assert.doesNotMatch(text, /Waiting for the settings document/)
+})
+
+test('a route edit staged before the document loads never mutes the prompt', async () => {
+  // Regression: seeding the prompt draft from a not-yet-loaded value turned a
+  // route edit into a silent `prompt: ""` write, wiping the saved guidance for
+  // a user who only touched the allowlist — and blanking the box on the way.
+  const scope = makeScope({})
+  const card = loadCard(scope)
+  const first = card.render(cardOf(card))
+  // Nothing has answered yet; the fallback list still renders a route.
+  button(first.tree, 'Remove').props.onClick()
+  await settle(first)
+
+  // The settings document and the catalog arrive afterwards.
+  scope.set({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT })
+  const second = card.render(cardOf(card))
+  assert.equal(promptBox(second.tree).props.value, CUSTOM_PROMPT, 'a route edit blanked the saved prompt')
+  assert.match(textOf(second.tree), /Custom — Reset to default restores the shipped text/)
+
+  await button(second.tree, 'Save').props.onClick()
+  assert.deepEqual(scope.writes.map(([field]) => field), ['efforts', 'routes'], 'a route edit wrote the prompt')
+})
+
+test('Discard drops a staged prompt edit without writing anything', async () => {
+  const scope = makeScope({ routes: ['inherit/current'], efforts: {}, prompt: CUSTOM_PROMPT })
+  const card = loadCard(scope)
+  const first = card.render(cardOf(card))
+  await settle(first)
+
+  promptBox(card.render(cardOf(card)).tree).props.onChange({ target: { value: 'Half-typed replac' } })
+  const staged = card.render(cardOf(card))
+  assert.match(textOf(staged.tree), /Edited — Save to apply/)
+  button(staged.tree, 'Discard').props.onClick()
+
+  const discarded = card.render(cardOf(card))
+  assert.equal(promptBox(discarded.tree).props.value, CUSTOM_PROMPT)
+  assert.match(textOf(discarded.tree), /Custom — Reset to default restores the shipped text/)
+  assert.deepEqual(scope.writes, [], 'Discard wrote something')
 })
 
 test('nothing is written until Save, and Save writes both fields', async () => {
@@ -240,9 +475,34 @@ test('no control is left on a transparent background', () => {
   )
 })
 
+test('Save is one revision-fenced write against the patch-row form', async () => {
+  // Regression: DSH 0.1.7 keys Settings forms by patch row id, so the old
+  // `dsh-subagent-model` namespace resolved to no form and every save vanished.
+  const scope = makeScope({ routes: ['inherit/current'], efforts: {} })
+  const card = loadCard(scope)
+  assert.deepEqual(card.requested, ['subagent-model-settings'])
+  const first = card.render(card.registrations.find(one => one.options.name === 'settings.plugins.tab').Component)
+  flatten(first.tree).find(one => one.type === 'button' && one.children.includes('Remove')).props.onClick()
+  const second = card.render(card.registrations.find(one => one.options.name === 'settings.plugins.tab').Component)
+  await flatten(second.tree).find(one => one.type === 'button' && one.children.includes('Save')).props.onClick()
+  assert.deepEqual(scope.revisions, [7], 'save was not a single write fenced by the read revision')
+})
+
+test('a Host-refused save keeps the staged values and says so', async () => {
+  const scope = makeScope({ routes: ['kiro/claude-opus-5'], efforts: {} })
+  scope.mutate = async () => false
+  const card = loadCard(scope)
+  const first = card.render(card.registrations.find(one => one.options.name === "settings.plugins.tab").Component)
+  flatten(first.tree).find(one => one.type === 'button' && one.children.includes('Remove')).props.onClick()
+  const second = card.render(card.registrations.find(one => one.options.name === "settings.plugins.tab").Component)
+  await flatten(second.tree).find(one => one.type === 'button' && one.children.includes('Save')).props.onClick()
+  const third = card.render(card.registrations.find(one => one.options.name === "settings.plugins.tab").Component)
+  assert.match(textOf(third.tree), /Save failed/)
+})
+
 test('a failed save keeps the staged values and says so', async () => {
   const scope = makeScope({ routes: ['kiro/claude-opus-5'], efforts: {} })
-  scope.set = async () => { throw new Error('read-only') }
+  scope.mutate = async () => { throw new Error('transport') }
   const card = loadCard(scope)
   const first = card.render(card.registrations.find(one => one.options.name === "settings.plugins.tab").Component)
   flatten(first.tree).find(one => one.type === 'button' && one.children.includes('Remove')).props.onClick()
